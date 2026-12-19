@@ -111,6 +111,7 @@ pub(super) struct Owner {
     shapes: Vec<OverlayShape>,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
+    submit_cutoff: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -148,6 +149,28 @@ pub(super) struct Owner {
     dry_run_steps: Vec<Step>,
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
+}
+
+/// Whether a physical key press should pause the session.
+///
+/// Text typed into the local HUD editor is not a takeover attempt: composing
+/// CJK text requires several keystrokes, and pausing on each one aborts the
+/// composition and leaves the pill showing "Paused". Escape is handled before
+/// this helper and always stops the session, so the safety stop is preserved.
+fn key_takeover(pressed: bool, state: SessionState) -> bool {
+    pressed && !matches!(state, Editing)
+}
+
+/// Whether a physical key press was already generated before the HUD committed.
+///
+/// The global monitor observes the same Enter key before the pill receives it,
+/// so its receipt timestamp is no later than the moment `SubmitCommand` is
+/// handled. Any key stamped after that moment is new user input and must still
+/// pause the session. Escape is never suppressed.
+fn duplicate_submit_key(cutoff: Option<Instant>, at: Instant, kind: &InputKind) -> bool {
+    cutoff.is_some_and(|cutoff| at <= cutoff)
+        && matches!(kind, InputKind::Key { key, pressed: true }
+            if !key.eq_ignore_ascii_case("Escape") && !key.eq_ignore_ascii_case("Esc"))
 }
 
 impl Owner {
@@ -220,6 +243,7 @@ impl Owner {
             shapes: Vec::new(),
             last_escape: None,
             takeover_until: None,
+            submit_cutoff: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -661,6 +685,11 @@ impl Owner {
             OverlayEvent::SubmitCommand(text) => {
                 // Only an explicit commit from the local editor can resume editing.
                 if self.status.state == Editing {
+                    // The global monitor runs before the HUD receives the same
+                    // Enter. Remember this moment so a late-arriving duplicate
+                    // cannot pause the task the user just launched, while a key
+                    // pressed after submitting still takes over.
+                    self.submit_cutoff = Some(Instant::now());
                     match self.resume().await {
                         Ok(()) => self.command(CommandOrigin::LocalText, text, None).await,
                         Err(error) => self.report_error(error),
@@ -672,6 +701,13 @@ impl Owner {
 
     async fn input(&mut self, event: InputEvent) {
         if event.source == InputSource::Synthetic {
+            return;
+        }
+        // The Enter that commits the HUD pill is seen twice: once by the pill
+        // (submitting the command) and once by the physical monitor. Ignore
+        // that duplicate key press, but never a key pressed after submitting
+        // and never Escape, which remains an immediate safety stop.
+        if duplicate_submit_key(self.submit_cutoff, event.at, &event.kind) {
             return;
         }
         // Physical events can queue while a local speech interruption drains.
@@ -723,7 +759,12 @@ impl Owner {
                     _ => pressed,
                 }
             }
-            InputKind::Key { pressed, .. } => pressed,
+            // While the local command editor has focus (Editing), keystrokes are
+            // the user composing text into the HUD, not an attempt to take over
+            // the desktop. Pausing here would abort IME composition and turn the
+            // pill into "Paused" on every keypress. Escape handling above still
+            // stops the session, so the global safety stop is preserved.
+            InputKind::Key { pressed, .. } => key_takeover(pressed, self.status.state),
             // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { dx, dy } => {
                 running
@@ -1456,5 +1497,90 @@ impl Owner {
             .await;
             (work, Completion::Annotated(reply, result, receipt))
         }));
+    }
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::{duplicate_submit_key, key_takeover};
+    use crate::control::SessionState;
+    use crate::desktop::InputKind;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn typing_in_the_hud_editor_does_not_pause_the_session() {
+        // Composing Chinese with an IME sends several physical key presses.
+        // None of them may pause the session while the pill is editing.
+        for pressed in [true, false] {
+            assert!(!key_takeover(pressed, SessionState::Editing));
+        }
+    }
+
+    #[test]
+    fn keypresses_still_take_over_in_every_other_state() {
+        for state in [
+            SessionState::Ready,
+            SessionState::Listening,
+            SessionState::Running,
+            SessionState::Paused,
+            SessionState::Terminated,
+            SessionState::Reviewing,
+        ] {
+            assert!(
+                key_takeover(true, state),
+                "a key press in {state:?} must still pause the session"
+            );
+            assert!(!key_takeover(false, state));
+        }
+    }
+
+    #[test]
+    fn only_a_key_press_stamped_before_the_hud_submit_is_ignored() {
+        let now = Instant::now();
+        let cutoff = Some(now);
+        let press = InputKind::Key {
+            key: "Key".into(),
+            pressed: true,
+        };
+        let release = InputKind::Key {
+            key: "Key".into(),
+            pressed: false,
+        };
+        // The monitor saw this key before the HUD committed, so it is the
+        // editor's own keystroke, not a takeover attempt.
+        assert!(duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &press
+        ));
+        // A key pressed after submitting must still pause the new command.
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now + Duration::from_millis(1),
+            &press
+        ));
+        // Releases and non-key events never pause and are never suppressed.
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &release
+        ));
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &InputKind::Motion { dx: 1.0, dy: 0.0 }
+        ));
+        // Escape always reaches the safety-stop handler.
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &InputKind::Key {
+                key: "Escape".into(),
+                pressed: true,
+            }
+        ));
+        // Without a submit cutoff nothing is suppressed.
+        assert!(!duplicate_submit_key(None, now, &press));
     }
 }
