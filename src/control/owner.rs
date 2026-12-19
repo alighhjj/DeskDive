@@ -28,10 +28,6 @@ use review::Pending;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
-/// Grace window after committing the HUD command pill. The Enter keystroke is
-/// observed both by the pill (which submits) and by the physical monitor; this
-/// keeps the latter from pausing the task the user just launched.
-const SUBMIT_TAKEOVER_GRACE: Duration = Duration::from_millis(750);
 
 type Job = BoxFuture<'static, (Work, Completion)>;
 type MemoryReloadTask = (
@@ -115,7 +111,7 @@ pub(super) struct Owner {
     shapes: Vec<OverlayShape>,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
-    submit_grace_until: Option<Instant>,
+    submit_cutoff: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -165,10 +161,16 @@ fn key_takeover(pressed: bool, state: SessionState) -> bool {
     pressed && !matches!(state, Editing)
 }
 
-/// Whether a physical event falls inside the post-submit grace window and is
-/// not the Escape safety stop, so it should be ignored for takeover purposes.
-fn in_submit_grace(until: Option<Instant>, at: Instant, is_escape: bool) -> bool {
-    until.is_some_and(|until| at <= until) && !is_escape
+/// Whether a physical key press was already generated before the HUD committed.
+///
+/// The global monitor observes the same Enter key before the pill receives it,
+/// so its receipt timestamp is no later than the moment `SubmitCommand` is
+/// handled. Any key stamped after that moment is new user input and must still
+/// pause the session. Escape is never suppressed.
+fn duplicate_submit_key(cutoff: Option<Instant>, at: Instant, kind: &InputKind) -> bool {
+    cutoff.is_some_and(|cutoff| at <= cutoff)
+        && matches!(kind, InputKind::Key { key, pressed: true }
+            if !key.eq_ignore_ascii_case("Escape") && !key.eq_ignore_ascii_case("Esc"))
 }
 
 impl Owner {
@@ -241,7 +243,7 @@ impl Owner {
             shapes: Vec::new(),
             last_escape: None,
             takeover_until: None,
-            submit_grace_until: None,
+            submit_cutoff: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -683,15 +685,13 @@ impl Owner {
             OverlayEvent::SubmitCommand(text) => {
                 // Only an explicit commit from the local editor can resume editing.
                 if self.status.state == Editing {
+                    // The global monitor runs before the HUD receives the same
+                    // Enter. Remember this moment so a late-arriving duplicate
+                    // cannot pause the task the user just launched, while a key
+                    // pressed after submitting still takes over.
+                    self.submit_cutoff = Some(Instant::now());
                     match self.resume().await {
-                        Ok(()) => {
-                            // The Enter that commits the pill is also seen by the
-                            // physical input monitor. Grant a short window so that
-                            // same keystroke (arriving after the state left Editing)
-                            // is not treated as a takeover and pauses the new task.
-                            self.submit_grace_until = Some(Instant::now() + SUBMIT_TAKEOVER_GRACE);
-                            self.command(CommandOrigin::LocalText, text, None).await
-                        }
+                        Ok(()) => self.command(CommandOrigin::LocalText, text, None).await,
                         Err(error) => self.report_error(error),
                     }
                 }
@@ -704,12 +704,10 @@ impl Owner {
             return;
         }
         // The Enter that commits the HUD pill is seen twice: once by the pill
-        // (submitting the command and opening this grace window) and once by the
-        // physical monitor. Ignore takeover within that window, except Escape,
-        // which must always remain an immediate safety stop.
-        let is_escape = matches!(&event.kind, InputKind::Key { key, pressed: true }
-            if key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc"));
-        if in_submit_grace(self.submit_grace_until, event.at, is_escape) {
+        // (submitting the command) and once by the physical monitor. Ignore
+        // that duplicate key press, but never a key pressed after submitting
+        // and never Escape, which remains an immediate safety stop.
+        if duplicate_submit_key(self.submit_cutoff, event.at, &event.kind) {
             return;
         }
         // Physical events can queue while a local speech interruption drains.
@@ -1504,8 +1502,10 @@ impl Owner {
 
 #[cfg(test)]
 mod takeover_tests {
-    use super::{SUBMIT_TAKEOVER_GRACE, in_submit_grace, key_takeover};
+    use super::{duplicate_submit_key, key_takeover};
     use crate::control::SessionState;
+    use crate::desktop::InputKind;
+    use std::time::Duration;
     use tokio::time::Instant;
 
     #[test]
@@ -1536,28 +1536,51 @@ mod takeover_tests {
     }
 
     #[test]
-    fn submitting_enter_is_granted_but_escape_is_not() {
+    fn only_a_key_press_stamped_before_the_hud_submit_is_ignored() {
         let now = Instant::now();
-        let until = Some(now + SUBMIT_TAKEOVER_GRACE);
-        // The duplicate Enter arriving right after commit is ignored.
-        assert!(in_submit_grace(
-            until,
-            now + SUBMIT_TAKEOVER_GRACE / 2,
-            false
+        let cutoff = Some(now);
+        let press = InputKind::Key {
+            key: "Key".into(),
+            pressed: true,
+        };
+        let release = InputKind::Key {
+            key: "Key".into(),
+            pressed: false,
+        };
+        // The monitor saw this key before the HUD committed, so it is the
+        // editor's own keystroke, not a takeover attempt.
+        assert!(duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &press
+        ));
+        // A key pressed after submitting must still pause the new command.
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now + Duration::from_millis(1),
+            &press
+        ));
+        // Releases and non-key events never pause and are never suppressed.
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &release
+        ));
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &InputKind::Motion { dx: 1.0, dy: 0.0 }
         ));
         // Escape always reaches the safety-stop handler.
-        assert!(!in_submit_grace(
-            until,
-            now + SUBMIT_TAKEOVER_GRACE / 2,
-            true
+        assert!(!duplicate_submit_key(
+            cutoff,
+            now - Duration::from_millis(1),
+            &InputKind::Key {
+                key: "Escape".into(),
+                pressed: true,
+            }
         ));
-        // Events after the grace window take over normally.
-        assert!(!in_submit_grace(
-            until,
-            now + SUBMIT_TAKEOVER_GRACE * 2,
-            false
-        ));
-        // No grace window configured means no suppression.
-        assert!(!in_submit_grace(None, now, false));
+        // Without a submit cutoff nothing is suppressed.
+        assert!(!duplicate_submit_key(None, now, &press));
     }
 }
