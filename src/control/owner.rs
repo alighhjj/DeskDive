@@ -150,6 +150,16 @@ pub(super) struct Owner {
     active_step: Option<Step>,
 }
 
+/// Whether a physical key press should pause the session.
+///
+/// Text typed into the local HUD editor is not a takeover attempt: composing
+/// CJK text requires several keystrokes, and pausing on each one aborts the
+/// composition and leaves the pill showing "Paused". Escape is handled before
+/// this helper and always stops the session, so the safety stop is preserved.
+fn key_takeover(pressed: bool, state: SessionState) -> bool {
+    pressed && !matches!(state, Editing)
+}
+
 impl Owner {
     pub(super) fn new(
         config: ControlConfig,
@@ -723,7 +733,12 @@ impl Owner {
                     _ => pressed,
                 }
             }
-            InputKind::Key { pressed, .. } => pressed,
+            // While the local command editor has focus (Editing), keystrokes are
+            // the user composing text into the HUD, not an attempt to take over
+            // the desktop. Pausing here would abort IME composition and turn the
+            // pill into "Paused" on every keypress. Escape handling above still
+            // stops the session, so the global safety stop is preserved.
+            InputKind::Key { pressed, .. } => key_takeover(pressed, self.status.state),
             // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { dx, dy } => {
                 running
@@ -1456,5 +1471,38 @@ impl Owner {
             .await;
             (work, Completion::Annotated(reply, result, receipt))
         }));
+    }
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::key_takeover;
+    use crate::control::SessionState;
+
+    #[test]
+    fn typing_in_the_hud_editor_does_not_pause_the_session() {
+        // Composing Chinese with an IME sends several physical key presses.
+        // None of them may pause the session while the pill is editing.
+        for pressed in [true, false] {
+            assert!(!key_takeover(pressed, SessionState::Editing));
+        }
+    }
+
+    #[test]
+    fn keypresses_still_take_over_in_every_other_state() {
+        for state in [
+            SessionState::Ready,
+            SessionState::Listening,
+            SessionState::Running,
+            SessionState::Paused,
+            SessionState::Terminated,
+            SessionState::Reviewing,
+        ] {
+            assert!(
+                key_takeover(true, state),
+                "a key press in {state:?} must still pause the session"
+            );
+            assert!(!key_takeover(false, state));
+        }
     }
 }
