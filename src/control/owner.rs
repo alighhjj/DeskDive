@@ -1506,7 +1506,7 @@ impl Owner {
 mod takeover_tests {
     use super::{SUBMIT_TAKEOVER_GRACE, in_submit_grace, key_takeover};
     use crate::control::SessionState;
-    use std::time::Instant;
+    use tokio::time::Instant;
 
     #[test]
     fn typing_in_the_hud_editor_does_not_pause_the_session() {
@@ -1540,11 +1540,23 @@ mod takeover_tests {
         let now = Instant::now();
         let until = Some(now + SUBMIT_TAKEOVER_GRACE);
         // The duplicate Enter arriving right after commit is ignored.
-        assert!(in_submit_grace(until, now + SUBMIT_TAKEOVER_GRACE / 2, false));
+        assert!(in_submit_grace(
+            until,
+            now + SUBMIT_TAKEOVER_GRACE / 2,
+            false
+        ));
         // Escape always reaches the safety-stop handler.
-        assert!(!in_submit_grace(until, now + SUBMIT_TAKEOVER_GRACE / 2, true));
+        assert!(!in_submit_grace(
+            until,
+            now + SUBMIT_TAKEOVER_GRACE / 2,
+            true
+        ));
         // Events after the grace window take over normally.
-        assert!(!in_submit_grace(until, now + SUBMIT_TAKEOVER_GRACE * 2, false));
+        assert!(!in_submit_grace(
+            until,
+            now + SUBMIT_TAKEOVER_GRACE * 2,
+            false
+        ));
         // No grace window configured means no suppression.
         assert!(!in_submit_grace(None, now, false));
     }
