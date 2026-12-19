@@ -28,6 +28,10 @@ use review::Pending;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
+/// Grace window after committing the HUD command pill. The Enter keystroke is
+/// observed both by the pill (which submits) and by the physical monitor; this
+/// keeps the latter from pausing the task the user just launched.
+const SUBMIT_TAKEOVER_GRACE: Duration = Duration::from_millis(750);
 
 type Job = BoxFuture<'static, (Work, Completion)>;
 type MemoryReloadTask = (
@@ -111,6 +115,7 @@ pub(super) struct Owner {
     shapes: Vec<OverlayShape>,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
+    submit_grace_until: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -158,6 +163,12 @@ pub(super) struct Owner {
 /// this helper and always stops the session, so the safety stop is preserved.
 fn key_takeover(pressed: bool, state: SessionState) -> bool {
     pressed && !matches!(state, Editing)
+}
+
+/// Whether a physical event falls inside the post-submit grace window and is
+/// not the Escape safety stop, so it should be ignored for takeover purposes.
+fn in_submit_grace(until: Option<Instant>, at: Instant, is_escape: bool) -> bool {
+    until.is_some_and(|until| at <= until) && !is_escape
 }
 
 impl Owner {
@@ -230,6 +241,7 @@ impl Owner {
             shapes: Vec::new(),
             last_escape: None,
             takeover_until: None,
+            submit_grace_until: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -672,7 +684,14 @@ impl Owner {
                 // Only an explicit commit from the local editor can resume editing.
                 if self.status.state == Editing {
                     match self.resume().await {
-                        Ok(()) => self.command(CommandOrigin::LocalText, text, None).await,
+                        Ok(()) => {
+                            // The Enter that commits the pill is also seen by the
+                            // physical input monitor. Grant a short window so that
+                            // same keystroke (arriving after the state left Editing)
+                            // is not treated as a takeover and pauses the new task.
+                            self.submit_grace_until = Some(Instant::now() + SUBMIT_TAKEOVER_GRACE);
+                            self.command(CommandOrigin::LocalText, text, None).await
+                        }
                         Err(error) => self.report_error(error),
                     }
                 }
@@ -682,6 +701,15 @@ impl Owner {
 
     async fn input(&mut self, event: InputEvent) {
         if event.source == InputSource::Synthetic {
+            return;
+        }
+        // The Enter that commits the HUD pill is seen twice: once by the pill
+        // (submitting the command and opening this grace window) and once by the
+        // physical monitor. Ignore takeover within that window, except Escape,
+        // which must always remain an immediate safety stop.
+        let is_escape = matches!(&event.kind, InputKind::Key { key, pressed: true }
+            if key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc"));
+        if in_submit_grace(self.submit_grace_until, event.at, is_escape) {
             return;
         }
         // Physical events can queue while a local speech interruption drains.
@@ -1476,8 +1504,9 @@ impl Owner {
 
 #[cfg(test)]
 mod takeover_tests {
-    use super::key_takeover;
+    use super::{SUBMIT_TAKEOVER_GRACE, in_submit_grace, key_takeover};
     use crate::control::SessionState;
+    use std::time::Instant;
 
     #[test]
     fn typing_in_the_hud_editor_does_not_pause_the_session() {
@@ -1504,5 +1533,19 @@ mod takeover_tests {
             );
             assert!(!key_takeover(false, state));
         }
+    }
+
+    #[test]
+    fn submitting_enter_is_granted_but_escape_is_not() {
+        let now = Instant::now();
+        let until = Some(now + SUBMIT_TAKEOVER_GRACE);
+        // The duplicate Enter arriving right after commit is ignored.
+        assert!(in_submit_grace(until, now + SUBMIT_TAKEOVER_GRACE / 2, false));
+        // Escape always reaches the safety-stop handler.
+        assert!(!in_submit_grace(until, now + SUBMIT_TAKEOVER_GRACE / 2, true));
+        // Events after the grace window take over normally.
+        assert!(!in_submit_grace(until, now + SUBMIT_TAKEOVER_GRACE * 2, false));
+        // No grace window configured means no suppression.
+        assert!(!in_submit_grace(None, now, false));
     }
 }
